@@ -22,6 +22,7 @@ can't, and the exact steps to unblock the degraded paths.
 | Azure Flexible Server | 📄 yes, via `azure_pg_admin` | 📄 two server params + restart | 📄 no (direct) | 📄 yes | ⏳ unverified |
 | Supabase | ⏳ limited (no superuser) | 📄 preloaded | 📄 **yes** (`:6543`) | 📄 yes | 📄 documented |
 | Neon | ⏳ limited (no superuser) | 📄 preloaded | 📄 **yes** (`-pooler` host) | ❌ **no** (scale-to-zero) | 📄 documented |
+| Prisma Postgres | ❌ no (`CREATE ROLE` and `GRANT` rejected; the default user passes the check) | ✅ preloaded | ✅ no (direct, `db.prisma.io`) | ✅ yes (9 h idle) | ✅ verified live (pgbot 0.10.0 and 0.11.1, PG 17.2); ❌ pooled host unsafe, `advise`, `logs` |
 
 Legend: ✅ confirmed live · 📄 documented, not yet live-tested · ⏳ unknown, needs a live check · ❌ not supported / notable limitation.
 
@@ -83,6 +84,29 @@ detection works even when the host is a bare IP or sits behind a proxy.
 - **`pg_stat_statements`:** preloaded — just `CREATE EXTENSION pg_stat_statements;`.
 - **Pooler:** the pooled endpoint uses a **`-pooler` host suffix** (PgBouncer transaction mode). pgbot detects it and proceeds with a note.
 - **Idle/stats:** **scale-to-zero.** After the compute suspends, cumulative statistics are discarded; the first run after a wake sees a near-zero stats window. This is the canonical case pgbot's cold-window detection (T2) exists for — counter-based findings are suppressed until the window exceeds 15 minutes, and the wait-event profile (ASH) may be the only usable signal.
+
+## Prisma Postgres
+
+Verified live on 2026-12-02 with pgbot 0.10.0 (npm) and 0.11.1 (release binary)
+against PostgreSQL 17.2, on the direct host and on the pooled host, with a small
+order schema (620k rows) and a `pgbench` custom-script load.
+
+- **Connecting:** use the **direct** host, `db.prisma.io:5432`. It is the one in the default connection string (the `DATABASE_URL` that `npx create-db` writes). `sslmode=require` and `sslmode=verify-full` both work.
+  ```bash
+  pgbot inspect "postgres://user:pass@db.prisma.io:5432/postgres?sslmode=require"
+  ```
+- **`pg_monitor`:** not grantable. The database user is a restricted superuser: `pgbot init "$DATABASE_URL" | psql "$DATABASE_URL"` fails on all three statements (`restricted superuser cannot create roles`, `restricted superuser cannot grant or revoke roles`, `restricted superuser cannot grant or revoke privileges`). Connect as that user instead: `pgbot init --verify` reports `role holds pg_monitor` and `server.has_pg_monitor` is `true`. It is a read-write user, so the only read-only boundary is pgbot's session pinning.
+- **`pg_stat_statements`:** preloaded (`shared_preload_libraries = pg_stat_statements,prisma_postgres`) but not created. `CREATE EXTENSION pg_stat_statements;` is sufficient, with no restart. pgbot reports the provider as `unknown`, so the degraded-path hint is the generic `postgresql.conf` one. The view also holds the platform's own maintenance statements (`SELECT ppg.verify()`, `SELECT ppg.backup_info($1)`), which appear in `pgbot queries` next to yours.
+- **Pooler:** the pooled host is `pooled.db.prisma.io` (PgBouncer, transaction mode). **Do not run pgbot against it.** Detection does not fire, so there is no note and `--strict-pooler` exits as if the connection were direct. The report itself is complete, but pgbot's session-level `SET`s stay on the pooler's server connections after pgbot exits, and later clients of the pooled host that land on one of them inherit `default_transaction_read_only=on`, `statement_timeout=15s`, `lock_timeout=2s` and `idle_in_transaction_session_timeout=10s`. Application writes then fail with `cannot execute INSERT in a read-only transaction`, on some or all pooled connections. To recover, terminate the pooler's backends from the direct host; the pooled host opens clean ones on the next query. The pooler's backends cannot be told apart from direct sessions in `pg_stat_activity`, so this also closes other direct sessions of the same user:
+  ```sql
+  SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+  WHERE usename = current_user AND backend_type = 'client backend' AND pid <> pg_backend_pid();
+  ```
+  Then confirm through the pooled host that `SHOW default_transaction_read_only;` reads `off`. Left alone, the settings were still in place 5 minutes after the run and gone 9 hours later, once the pooler had replaced its idle server connections.
+- **Idle/stats:** no reset observed. A `create-db` database left untouched for 8 h 49 min kept the same `pg_postmaster_start_time()`, its `pg_stat_database` and `pg_stat_user_tables` counters and its `pg_stat_statements` rows, and pgbot reported an 8h window on the next run. The window starts when the database is created, so a new database is a cold window for its first 15 minutes.
+- **Capability-gated:** PG 17, so `pg_stat_io`, `pg_stat_wal` and `pg_stat_checkpointer` are all present and the WAL and IO sections are sampled. Replication reads as a primary with no standbys. `track_io_timing` is off by default; `ALTER DATABASE postgres SET track_io_timing = on;` is accepted and clears the `io_timing_off` finding.
+- **Not available:** `pgbot advise` (the `hypopg` extension is not offered: `extension "hypopg" is not available`) and `pgbot logs` (`logging_collector=off`, exit 3).
+- **Works as on community Postgres:** `inspect` (text, `--full`, `--json`, `--all-databases`), `lint`, `queries`, `indexes`, `tables`, `vacuum`, `activity`, `waits`, `why --duration`, `sql explain`, `tune`, `erd`, `schema snapshot`, `report`. The AI commands (`ask`, `explain`) and `mcp` were not exercised.
 
 ---
 

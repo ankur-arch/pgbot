@@ -541,6 +541,29 @@ pgbot inspect "postgres://postgres.<ref>:pass@aws-0-<region>.pooler.supabase.com
 - Supabase doesn't hand out superuser; the built-in `postgres` role already has
   broad read access, or grant `pg_monitor` to a dedicated role where allowed.
 
+### Prisma Postgres
+
+```bash
+# direct host (use this one):
+pgbot inspect "postgres://user:pass@db.prisma.io:5432/postgres?sslmode=require"
+```
+- Use the **direct** host, `db.prisma.io`. Do not point pgbot at the pooled host,
+  `pooled.db.prisma.io` (PgBouncer, transaction mode): pgbot does not detect it as
+  a pooler, `--strict-pooler` does not refuse it, and pgbot's session settings
+  (`default_transaction_read_only=on`, `statement_timeout=15s`, `lock_timeout=2s`)
+  stay on the pooler's server connections after pgbot exits. Other clients of the
+  pooled host then fail with `cannot execute INSERT in a read-only transaction`.
+  See [`docs/providers.md`](docs/providers.md#prisma-postgres) for the way back.
+- Connect as the database user from your connection string. It already passes the
+  `pg_monitor` check. `CREATE ROLE` and `GRANT` are rejected, so the `pgbot_ro`
+  recipe above and the `pgbot init` output do not apply. That user can write, so
+  the only read-only boundary is pgbot's own session pinning.
+- `pg_stat_statements` is preloaded: `CREATE EXTENSION pg_stat_statements;` is the
+  only step, with no restart. The provider is reported as `unknown`, so the hint
+  pgbot prints still mentions `postgresql.conf`.
+- `advise` and `logs` are unavailable: `hypopg` is not offered and
+  `logging_collector` is off.
+
 ### Postgres in Docker
 
 The connection string depends on **where pgbot runs relative to the container.**
